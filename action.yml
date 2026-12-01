@@ -38,7 +38,7 @@ inputs:
     required: false
     default: ${{ github.workspace }}
   head-sha:
-    description: "Expected PR head commit SHA to review and attach commit_id to (defaults to pull_request.head.sha on pull_request events; callers that check out a PR ref as workspace, especially on issue_comment, MUST pass that checkout's rev-parse HEAD)"
+    description: "Expected PR head commit SHA (40/64-char hex) to review and attach commit_id to. Defaults to pull_request.head.sha on pull_request events. Callers that check out a PR ref as workspace (especially on issue_comment) MUST check out pull_request.head.sha or refs/pull/<n>/head — NEVER actions/checkout's default refs/pull/<n>/merge commit — and pass that checkout's rev-parse HEAD."
     required: false
     default: ${{ github.event.pull_request.head.sha || '' }}
   api-key:

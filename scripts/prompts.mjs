@@ -238,6 +238,11 @@ export function buildPRUserMessage(prInfo, files, linkedIssueContext) {
     message += `\n\n> ⚠️ 差异已截断（超过 ${MAX_DIFF_SIZE / 1024}KB）。${detail}评审聚焦于可纳入上下文的最大变更。`;
   }
 
+  if (Number.isFinite(prInfo.changedFiles) && prInfo.changedFiles > files.length) {
+    const apiOmitted = prInfo.changedFiles - files.length;
+    message += `\n\n> ⚠️ GitHub Compare API 仅返回前 ${files.length}/${prInfo.changedFiles} 个变更文件，其余 ${apiOmitted} 个文件未纳入本次 diff；请勿对未见文件做无问题背书。`;
+  }
+
   return message;
 }
 

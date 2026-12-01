@@ -95,7 +95,7 @@ jobs:
 | `claude-model` | No | `""` | Model for the claude-code engine (`opus`, `sonnet`, or a full name); empty uses the CLI default |
 | `agy-model` | No | `""` | Model slug for the agy engine; empty defaults to `claude-opus-5-5-high` |
 | `workspace` | No | `github.workspace` | Directory local CLI engines (`claude-code`, `agy`) explore with read-only tools |
-| `head-sha` | No | `github.event.pull_request.head.sha \|\| ''` | Expected 40/64-char hex PR head commit SHA to review and attach `commit_id` to; callers that check out a PR ref as `workspace` (especially on `issue_comment`) **must** pass that checkout's `rev-parse HEAD` |
+| `head-sha` | No | `github.event.pull_request.head.sha \|\| ''` | Expected 40/64-char hex PR **head commit** SHA to review and attach `commit_id` to; callers that check out a PR ref as `workspace` (especially on `issue_comment`) **must** check out `pull_request.head.sha` or `refs/pull/<n>/head` (**not** `actions/checkout`'s default `refs/pull/<n>/merge` merge commit) and pass that checkout's `rev-parse HEAD` |
 | `api-key` | api engine | `""` | LLM API key; unused by `claude-code` and `agy` |
 | `base-url` | No | `""` | Custom API base URL |
 | `structured-output` | No | `auto` | OpenRouter Structured Outputs mode: `off` or `auto` |
@@ -107,7 +107,11 @@ Repo Guard does not impose an output-token limit on OpenAI-compatible requests, 
 
 ### Binding `head-sha` When Checking Out `workspace`
 
-Whenever your workflow checks out a PR ref as `workspace` (especially on `issue_comment` triggers, where `github.event.pull_request.head.sha` is empty), you **must** pass `head-sha` resolved from that checkout (`git rev-parse HEAD`). Otherwise, a concurrent push can advance the remote PR `head.sha` after checkout, causing `workspace` and the fetched diff to diverge:
+Whenever your workflow checks out a PR ref as `workspace` (especially on `issue_comment` triggers, where `github.event.pull_request.head.sha` is empty), you **must** satisfy three rules so `workspace`, the fetched diff, and `commit_id` stay bound to the exact same commit:
+
+1. `head-sha` must be the PR **head commit** SHA (never a synthetic merge commit).
+2. Your `actions/checkout@v4` step **must** explicitly set `ref` to `github.event.pull_request.head.sha` or `refs/pull/<n>/head`. **Do not** omit `ref` on `pull_request` events: default `actions/checkout@v4` checks out `refs/pull/<n>/merge`, whose `rev-parse HEAD` never matches `pull_request.head.sha` and will cause every PR review to be skipped as stale.
+3. Resolve `git rev-parse HEAD` from that PR-head checkout and pass it to `head-sha`:
 
 ```yaml
       - uses: actions/checkout@v4
@@ -259,10 +263,19 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'issue_comment' && github.event.issue.pull_request && format('refs/pull/{0}/head', github.event.issue.number)) || github.event.repository.default_branch }}
           clean: true
           persist-credentials: false
+      - name: Resolve checked-out PR head SHA
+        id: pr-head-sha
+        if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD | tr 'A-F' 'a-f')
+          [[ "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || { echo "::error::invalid PR head SHA: $sha"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: ceilf6/repo-guard@main
         with:
           engine: agy
           agy-model: claude-opus-5-5-high
+          head-sha: ${{ steps.pr-head-sha.outputs.sha }}
 ```
 
 ## How It Works

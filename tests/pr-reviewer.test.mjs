@@ -255,12 +255,13 @@ test('buildPRReview warns when PR changedFiles exceeds Compare API 300-file resp
     if (url.includes('/graphql')) {
       return jsonResponse({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
     }
-    return jsonResponse({ choices: [{ message: { content: '## 代码评审报告: Huge PR\n\n**处理建议:** 评论' } }] });
+    return jsonResponse({ choices: [{ message: { content: '## 代码评审报告: Huge PR\n\n**处理建议:** 批准' } }] });
   };
 
-  await buildPRReview(reviewConfig());
+  const review = await buildPRReview(reviewConfig());
 
   assert.ok(warnings.some((msg) => msg.includes('300/305')));
+  assert.equal(review.event, 'COMMENT');
 });
 
 test('publishPRReviewIfCurrent skips on pull_request when review is already marked stale and emits ::warning::', async () => {
@@ -285,7 +286,7 @@ test('publishPRReviewIfCurrent skips on pull_request when review is already mark
     reason: 'stale_before_review',
     currentHeadSha: SHA_B,
   });
-  assert.ok(warnings.some((msg) => msg.startsWith('::warning::') && msg.includes('stale_before_review')));
+  assert.ok(warnings.some((msg) => msg.startsWith('::warning::') && msg.includes('stale_before_review') && msg.includes('refs/pull/')));
   assert.equal(fetchCalls, 0);
   assert.equal(reviewCalls, 0);
   assert.equal(commentCalls, 0);

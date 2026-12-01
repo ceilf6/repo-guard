@@ -83,7 +83,10 @@ export async function buildPRReview(config) {
   const response = normalizeReviewResponse(stripThinkingBlocks(rawResponse), { type: 'pr', title: prInfo.title });
 
   const recommendation = extractRecommendation(response);
-  const event = mapRecommendationToEvent(recommendation);
+  let event = mapRecommendationToEvent(recommendation);
+  if (event === 'APPROVE' && Number.isFinite(prInfo.changedFiles) && prInfo.changedFiles > files.length) {
+    event = 'COMMENT';
+  }
   const inlineComments = extractInlineComments(response, files);
 
   return {
@@ -110,7 +113,7 @@ export async function publishPRReviewIfCurrent(review, config, deps = {}) {
   const notifyStaleSkip = async (reason, currentHeadSha) => {
     const resolvedCurrent = currentHeadSha || 'unknown';
     logger.warn(
-      `::warning::PR #${config.prNumber} 当前 HEAD 已推进为 ${resolvedCurrent}（目标提交 ${review.reviewedHeadSha}），跳过过期评审 (${reason})。`,
+      `::warning::PR #${config.prNumber} 当前 HEAD 已推进为 ${resolvedCurrent}（目标提交 ${review.reviewedHeadSha}），跳过过期评审 (${reason})。若每次 PR 评审均被跳过，请确认 checkout 显式检出了 pull_request.head.sha 或 refs/pull/<n>/head，而非默认的 refs/pull/<n>/merge 合并提交。`,
     );
     if (config.eventName === 'issue_comment') {
       try {

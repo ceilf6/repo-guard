@@ -9,6 +9,7 @@ import {
   isExternalTriggerComment,
   parseMaxReviews,
   publishExternalPRReviewIfCurrent,
+  runExternalDispatchLoop,
   selectUnprocessedTrigger,
   validateExternalDispatcherConfig,
 } from '../scripts/external-dispatcher-logic.mjs';
@@ -260,4 +261,53 @@ test('publishExternalPRReviewIfCurrent uses default fetchPRInfo and postComment 
     currentHeadSha: SHA_B,
   });
   assert.equal(postedBodies.length, 1);
+});
+
+test('runExternalDispatchLoop counts stale-after-LLM attempts toward maxReviews budget', async () => {
+  const buildCalls = [];
+  let publishCalls = 0;
+
+  const summary = await runExternalDispatchLoop(
+    [
+      { repo: 'o/r1', number: 1, state: 'open' },
+      { repo: 'o/r2', number: 2, state: 'open' },
+    ],
+    {
+      githubToken: 'tok',
+      actor: 'ceilf6',
+      trigger: '@ceilf6/repo-guard',
+      maxReviews: 1,
+      dryRun: false,
+      engine: 'api',
+      provider: 'openai',
+      model: 'gpt-4o',
+      claudeModel: '',
+      codexModel: '',
+      agyModel: '',
+      workspace: '',
+      apiKey: 'sk-test',
+      baseURL: '',
+      structuredOutput: 'auto',
+      providerOrder: '',
+      extraInstructions: '',
+    },
+    {
+      listIssueComments: async (repo) => [
+        { id: repo === 'o/r1' ? 10 : 20, user: { login: 'ceilf6' }, body: '@ceilf6/repo-guard check' },
+      ],
+      buildPRReview: async (cfg) => {
+        buildCalls.push(`${cfg.repo}#${cfg.prNumber}`);
+        return { stale: false, reviewedHeadSha: SHA_A, response: 'review' };
+      },
+      publishExternalPRReviewIfCurrent: async () => {
+        publishCalls++;
+        return { posted: false, reason: 'stale', currentHeadSha: SHA_B };
+      },
+      logger: { log() {}, warn() {} },
+    },
+  );
+
+  assert.deepEqual(buildCalls, ['o/r1#1']);
+  assert.equal(publishCalls, 1);
+  assert.deepEqual(summary, { attempted: 1, posted: 0 });
 });
