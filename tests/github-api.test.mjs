@@ -755,6 +755,7 @@ test('postPRReview and postComment auto-recover via NATIVE_FETCH -> curlFetch wi
   process.env.no_proxy = '127.0.0.1,localhost';
   t.after(() => {
     globalThis.fetch = originalFetch;
+    githubApi.resetCurlFallbackState();
     if (savedNoProxy === undefined) delete process.env.NO_PROXY;
     else process.env.NO_PROXY = savedNoProxy;
     if (savedNoProxyLower === undefined) delete process.env.no_proxy;
@@ -763,6 +764,7 @@ test('postPRReview and postComment auto-recover via NATIVE_FETCH -> curlFetch wi
 
   // Ensure globalThis.fetch is the real native fetch so NATIVE_FETCH branch executes!
   globalThis.fetch = originalFetch;
+  githubApi.resetCurlFallbackState();
 
   const curlReceived = [];
   let nodeDropCount = 0;
@@ -799,12 +801,13 @@ test('postPRReview and postComment auto-recover via NATIVE_FETCH -> curlFetch wi
       apiBaseUrl,
       retryDelaysMs: [1],
     });
+    // Second call uses sticky curl transport without re-hitting broken native fetch
     await githubApi.postComment('owner/repo', 91, 'Comment body', 'ghs_tok_1', {
       apiBaseUrl,
       retryDelaysMs: [1],
     });
 
-    assert.ok(nodeDropCount >= 4, `expected native fetch attempts to be dropped, got ${nodeDropCount}`);
+    assert.equal(nodeDropCount, 2, `expected only first call native fetch attempts to be dropped, got ${nodeDropCount}`);
     assert.equal(curlReceived.length, 2);
     assert.equal(curlReceived[0].url, '/repos/owner/repo/pulls/91/reviews');
     assert.equal(curlReceived[0].contentType, 'application/json');
@@ -889,6 +892,7 @@ test('githubFetch preserves original fetch error when curl fallbacks also fail',
         {},
         [1],
         {
+          curlRetryDelayMs: 1,
           curlFallback: async () => {
             throw new Error('curl exit 28');
           },

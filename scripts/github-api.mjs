@@ -147,7 +147,7 @@ export async function curlFetch(url, options = {}, curlOptions = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   const hasBody = options.body !== undefined && options.body !== null;
   const maxTimeSec = Math.max(1, Number(curlOptions.maxTimeSec || 45));
-  const connectTimeoutSec = Math.max(1, Number(curlOptions.connectTimeoutSec || 10));
+  const connectTimeoutSec = Math.max(1, Number(curlOptions.connectTimeoutSec || 15));
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'repo-guard-curl-'));
   const reqBodyPath = path.join(tmpDir, 'req.body');
   const resHeaderPath = path.join(tmpDir, 'res.headers');
@@ -278,33 +278,47 @@ export async function curlFetch(url, options = {}, curlOptions = {}) {
   }
 }
 
-async function tryCurlFallbacks(url, options, curlRunner) {
+/** @type {boolean | null} */
+let preferredCurlNoproxy = null;
+
+export function resetCurlFallbackState() {
+  preferredCurlNoproxy = null;
+}
+
+async function tryCurlFallbacks(url, options, curlRunner, fallbackOpts = {}) {
+  const rounds = Math.max(1, Number(fallbackOpts.rounds ?? 2));
+  const retryDelayMs = Math.max(0, Number(fallbackOpts.retryDelayMs ?? 1500));
   let lastCurlErr = null;
   /** @type {Response | null} */
   let lastTransientRes = null;
 
-  for (const noproxy of [false, true]) {
-    const modeLabel = noproxy ? 'curl --noproxy *' : 'curl (env proxy)';
-    try {
-      const res = await curlRunner(url, options, { noproxy });
-      if (TRANSIENT_GITHUB_STATUSES.has(res.status)) {
-        lastTransientRes = res;
-        if (!noproxy) {
-          console.warn(`GitHub API ${modeLabel} returned HTTP ${res.status} on ${url}, retrying direct...`);
+  for (let round = 0; round < rounds; round++) {
+    if (round > 0 && retryDelayMs > 0) {
+      await sleep(retryDelayMs);
+    }
+    for (const noproxy of [false, true]) {
+      const modeLabel = noproxy ? 'curl --noproxy *' : 'curl (env proxy)';
+      try {
+        const res = await curlRunner(url, options, { noproxy });
+        if (TRANSIENT_GITHUB_STATUSES.has(res.status)) {
+          lastTransientRes = res;
+          console.warn(
+            `GitHub API ${modeLabel} returned HTTP ${res.status} on ${url} (round ${round + 1}/${rounds}).`,
+          );
           continue;
         }
-        console.warn(`GitHub API ${modeLabel} still returned transient HTTP ${res.status} on ${url}.`);
-        return { res, err: null };
+        console.warn(`GitHub API recovered via ${modeLabel} on ${url} (HTTP ${res.status}).`);
+        return { res, err: null, noproxy };
+      } catch (curlErr) {
+        lastCurlErr = curlErr;
+        console.warn(
+          `GitHub API ${modeLabel} failed on ${url} (round ${round + 1}/${rounds}): ${redactCurlDiagnostic(formatFetchError(curlErr))}`,
+        );
       }
-      console.warn(`GitHub API recovered via ${modeLabel} on ${url} (HTTP ${res.status}).`);
-      return { res, err: null };
-    } catch (curlErr) {
-      lastCurlErr = curlErr;
-      console.warn(`GitHub API ${modeLabel} failed on ${url}: ${redactCurlDiagnostic(formatFetchError(curlErr))}`);
     }
   }
 
-  return { res: lastTransientRes, err: lastCurlErr };
+  return { res: lastTransientRes, err: lastCurlErr, noproxy: null };
 }
 
 export async function githubFetch(
@@ -313,12 +327,31 @@ export async function githubFetch(
   retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
   transportOptions = {},
 ) {
+  const isDefaultNative =
+    globalThis.fetch === NATIVE_FETCH && transportOptions.curlFallback === undefined;
   const curlRunner =
     transportOptions.curlFallback !== undefined
       ? transportOptions.curlFallback
       : globalThis.fetch === NATIVE_FETCH
         ? curlFetch
         : null;
+  const fallbackOpts = {
+    rounds: transportOptions.curlRounds ?? 2,
+    retryDelayMs: transportOptions.curlRetryDelayMs ?? 1500,
+  };
+
+  if (isDefaultNative && preferredCurlNoproxy !== null && curlRunner) {
+    const stickyNoproxy = preferredCurlNoproxy;
+    try {
+      const stickyRes = await curlRunner(url, options, { noproxy: stickyNoproxy });
+      if (!TRANSIENT_GITHUB_STATUSES.has(stickyRes.status)) {
+        return stickyRes;
+      }
+    } catch {
+      // Sticky transport degraded; reset and run full fetch + fallback cycle.
+    }
+    preferredCurlNoproxy = null;
+  }
 
   let attempt = 0;
   while (true) {
@@ -332,8 +365,13 @@ export async function githubFetch(
           continue;
         }
         if (curlRunner) {
-          const fallback = await tryCurlFallbacks(url, options, curlRunner);
-          if (fallback.res) return fallback.res;
+          const fallback = await tryCurlFallbacks(url, options, curlRunner, fallbackOpts);
+          if (fallback.res) {
+            if (isDefaultNative && fallback.noproxy !== null) {
+              preferredCurlNoproxy = fallback.noproxy;
+            }
+            return fallback.res;
+          }
         }
       }
       return res;
@@ -346,10 +384,15 @@ export async function githubFetch(
       }
       let curlSuffix = '';
       if (curlRunner) {
-        const fallback = await tryCurlFallbacks(url, options, curlRunner);
-        if (fallback.res) return fallback.res;
+        const fallback = await tryCurlFallbacks(url, options, curlRunner, fallbackOpts);
+        if (fallback.res) {
+          if (isDefaultNative && fallback.noproxy !== null) {
+            preferredCurlNoproxy = fallback.noproxy;
+          }
+          return fallback.res;
+        }
         if (fallback.err) {
-          curlSuffix = `; curl fallback failed: ${formatFetchError(fallback.err)}`;
+          curlSuffix = `; curl fallback failed: ${redactCurlDiagnostic(formatFetchError(fallback.err))}`;
         }
       }
       const wrapped = new Error(`GitHub API request failed: ${formatFetchError(err)}${curlSuffix}`);
