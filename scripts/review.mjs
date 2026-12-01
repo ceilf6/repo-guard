@@ -1,9 +1,9 @@
 // @ts-check
 import { DEFAULT_AGY_MODEL } from './agy-client.mjs';
 import { completeReview, parseReviewEngineChain } from './review-engine.mjs';
-import { fetchIssue, postComment, postPRReview } from './github-api.mjs';
+import { fetchIssue, postComment } from './github-api.mjs';
 import { loadSystemPrompt, buildIssueUserMessage } from './prompts.mjs';
-import { buildPRReview } from './pr-reviewer.mjs';
+import { buildPRReview, publishPRReviewIfCurrent } from './pr-reviewer.mjs';
 import { ISSUE_REVIEW_RESPONSE_FORMAT } from './review-contracts.mjs';
 import {
   buildReviewConfig,
@@ -77,6 +77,7 @@ async function reviewPR(prNumber) {
   const review = await buildPRReview({
     repo: config.repo,
     prNumber,
+    headSha: config.headSha,
     githubToken: config.githubToken,
     engine: config.engine,
     provider: config.provider,
@@ -93,17 +94,22 @@ async function reviewPR(prNumber) {
     userPrompt,
   });
 
+  const publishCfg = {
+    repo: config.repo,
+    prNumber,
+    githubToken: config.githubToken,
+    eventName: config.eventName,
+  };
+  if (review.stale) {
+    await publishPRReviewIfCurrent(review, publishCfg);
+    return;
+  }
+
   console.log(`评审上下文: ${review.files.length} 个文件，${review.prInfo.additions + review.prInfo.deletions} 行变更，${review.linkedIssueContext.issues.length} 个关联 Issue`);
   console.log(`处理建议: ${review.recommendation} → GitHub 评审事件: ${review.event}`);
   console.log(`行级评论数: ${review.inlineComments.length}`);
 
-  try {
-    await postPRReview(config.repo, prNumber, review.response, review.event, review.inlineComments, config.githubToken);
-  } catch (err) {
-    // If inline review posting fails, keep the review body by falling back to a plain comment.
-    console.warn(`PR 评审发布失败（${err.message}），降级为普通评论...`);
-    await postComment(config.repo, prNumber, review.response, config.githubToken);
-  }
+  await publishPRReviewIfCurrent(review, publishCfg);
 }
 
 async function reviewIssue(issueNumber) {

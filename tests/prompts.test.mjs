@@ -140,3 +140,24 @@ test('action metadata no longer exposes language setting', () => {
   assert.doesNotMatch(action, /^\s+language:/m);
   assert.doesNotMatch(action, /REVIEW_LANGUAGE/);
 });
+
+test('buildPRUserMessage warns the model when prInfo.changedFiles exceeds Compare API files length', () => {
+  const message = buildPRUserMessage(
+    prInfo({
+      title: 'Large file-count rename',
+      additions: 305,
+      deletions: 0,
+      changedFiles: 305,
+    }),
+    Array.from({ length: 300 }, (_, i) => ({
+      filename: `src/f-${i}.js`,
+      status: 'added',
+      additions: 1,
+      deletions: 0,
+      patch: '@@ -0,0 +1 @@\n+export default 1;',
+    })),
+  );
+
+  assert.match(message, /Compare API 仅返回前 300\/305 个变更文件/);
+  assert.match(message, /其余 5 个文件未纳入本次 diff/);
+});

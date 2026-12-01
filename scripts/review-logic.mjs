@@ -11,11 +11,18 @@ import {
 } from './review-contracts.mjs';
 import { isLocalCliEngine, parseLLMConnectionEnv } from './review-engine.mjs';
 
+export const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+export function isValidCommitSha(value) {
+  return typeof value === 'string' && COMMIT_SHA_PATTERN.test(value);
+}
+
 export function buildReviewConfig(env) {
   return {
     ...parseLLMConnectionEnv(env),
     type: env.REVIEW_TYPE || 'both',
     workspace: env.REVIEW_WORKSPACE || '',
+    headSha: String(env.HEAD_SHA || '').trim().toLowerCase(),
     githubToken: env.GITHUB_TOKEN,
     prNumber: env.PR_NUMBER,
     issueNumber: env.ISSUE_NUMBER,
@@ -35,6 +42,9 @@ export function validateReviewConfig(config) {
   }
   if (!config.githubToken) {
     errors.push('GITHUB_TOKEN is required');
+  }
+  if (config.headSha && !isValidCommitSha(config.headSha)) {
+    errors.push('HEAD_SHA must be a 40- or 64-character hex commit SHA');
   }
   return errors;
 }

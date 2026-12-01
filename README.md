@@ -95,6 +95,7 @@ jobs:
 | `claude-model` | No | `""` | Model for the claude-code engine (`opus`, `sonnet`, or a full name); empty uses the CLI default |
 | `agy-model` | No | `""` | Model slug for the agy engine; empty defaults to `claude-opus-5-5-high` |
 | `workspace` | No | `github.workspace` | Directory local CLI engines (`claude-code`, `agy`) explore with read-only tools |
+| `head-sha` | No | `github.event.pull_request.head.sha \|\| ''` | Expected 40/64-char hex PR **head commit** SHA to review and attach `commit_id` to; callers that check out a PR ref as `workspace` (especially on `issue_comment`) **must** check out `pull_request.head.sha` or `refs/pull/<n>/head` (**not** `actions/checkout`'s default `refs/pull/<n>/merge` merge commit) and pass that checkout's `rev-parse HEAD` |
 | `api-key` | api engine | `""` | LLM API key; unused by `claude-code` and `agy` |
 | `base-url` | No | `""` | Custom API base URL |
 | `structured-output` | No | `auto` | OpenRouter Structured Outputs mode: `off` or `auto` |
@@ -103,6 +104,36 @@ jobs:
 | `extra-instructions` | No | `""` | Additional prompt instructions |
 
 Repo Guard does not impose an output-token limit on OpenAI-compatible requests, including OpenRouter. Anthropic Messages requires the parameter, so the Action supplies `max_tokens: 16384` internally; it is not configurable across providers.
+
+### Binding `head-sha` When Checking Out `workspace`
+
+Whenever your workflow checks out a PR ref as `workspace` (especially on `issue_comment` triggers, where `github.event.pull_request.head.sha` is empty), you **must** satisfy three rules so `workspace`, the fetched diff, and `commit_id` stay bound to the exact same commit:
+
+1. `head-sha` must be the PR **head commit** SHA (never a synthetic merge commit).
+2. Your `actions/checkout@v4` step **must** explicitly set `ref` to `github.event.pull_request.head.sha` or `refs/pull/<n>/head`. **Do not** omit `ref` on `pull_request` events: default `actions/checkout@v4` checks out `refs/pull/<n>/merge`, whose `rev-parse HEAD` never matches `pull_request.head.sha` and will cause every PR review to be skipped as stale.
+3. Resolve `git rev-parse HEAD` from that PR-head checkout and pass it to `head-sha`:
+
+```yaml
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || format('refs/pull/{0}/head', github.event.issue.number) }}
+          path: pr-head
+          persist-credentials: false
+      - name: Resolve checked-out PR head SHA
+        id: pr-head-sha
+        if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+        run: |
+          set -euo pipefail
+          sha=$(env -u GIT_DIR -u GIT_WORK_TREE git -C pr-head rev-parse HEAD | tr 'A-F' 'a-f')
+          [[ "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || { echo "::error::invalid pr-head SHA: $sha"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: ceilf6/repo-guard@main
+        with:
+          workspace: ${{ (github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)) && format('{0}/pr-head', github.workspace) || github.workspace }}
+          head-sha: ${{ steps.pr-head-sha.outputs.sha }}
+          # ...other inputs
+```
 
 ## Comment Triggers
 
@@ -232,10 +263,19 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'issue_comment' && github.event.issue.pull_request && format('refs/pull/{0}/head', github.event.issue.number)) || github.event.repository.default_branch }}
           clean: true
           persist-credentials: false
+      - name: Resolve checked-out PR head SHA
+        id: pr-head-sha
+        if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD | tr 'A-F' 'a-f')
+          [[ "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || { echo "::error::invalid PR head SHA: $sha"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: ceilf6/repo-guard@main
         with:
           engine: agy
           agy-model: claude-opus-5-5-high
+          head-sha: ${{ steps.pr-head-sha.outputs.sha }}
 ```
 
 ## How It Works
@@ -256,12 +296,12 @@ At runtime, the action clones the skills repo and assembles the system prompt fr
 
 ### PR Review
 1. Initializes skills from `ceilf6/ceilf6-skills` submodule
-2. Fetches the complete cumulative PR diff, metadata, and linked issue context via GitHub API
+2. Fetches PR metadata, linked issue context, and the commit-pinned cumulative PR diff via GitHub Compare API (`base.sha...head.sha`; Compare API returns up to 300 changed files per call, paired with the 100KB diff budget)
 3. Includes GitHub closing issues plus same-repo `#123` references from the PR title/body
 4. Truncates large diffs (>100KB) to focus on largest changes
 5. Assembles system prompt from `code-reviewer` skill
 6. Sends to LLM, extracts Chinese recommendation (`批准` / `评论` / `请求修改` / `需要人工判断`)
-7. Extracts inline findings and posts as PR review with line comments
+7. Re-verifies PR head SHA freshness before publishing and posts PR review anchored to `commit_id` (skipping stale reviews superseded by newer pushes)
 
 ### Issue Review
 1. Initializes skills from `ceilf6/ceilf6-skills` submodule

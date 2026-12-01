@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import * as githubApi from '../scripts/github-api.mjs';
 
 const {
+  fetchPRCompareDiff,
   fetchPRDiff,
+  fetchPRInfo,
   fetchPRLinkedIssues,
   listIssueComments,
   parseUnifiedDiffPatches,
+  postPRReview,
   searchIssuesAndPullRequests,
 } = githubApi;
 
@@ -407,4 +410,146 @@ test('githubFetch surfaces underlying cause code when retries are exhausted', as
     () => githubApi.githubFetch('https://api.github.com/zen', {}, [1, 1]),
     /GitHub API request failed: fetch failed \(ECONNRESET\)/,
   );
+});
+
+test('fetchPRInfo returns baseSha and headSha alongside ref names', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const baseSha = '1'.repeat(40);
+  const headSha = 'a'.repeat(40);
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    number: 7,
+    title: 'Bind head SHA',
+    body: 'Closes #32',
+    html_url: 'https://github.com/owner/repo/pull/7',
+    base: { ref: 'main', sha: baseSha },
+    head: { ref: 'fix-sha', sha: headSha },
+    user: { login: 'ceilf6' },
+    additions: 10,
+    deletions: 2,
+    changed_files: 1,
+  }), { status: 200 });
+
+  const info = await fetchPRInfo('owner/repo', 7, 'token');
+  assert.equal(info.base, 'main');
+  assert.equal(info.baseSha, baseSha);
+  assert.equal(info.head, 'fix-sha');
+  assert.equal(info.headSha, headSha);
+});
+
+test('fetchPRCompareDiff requests compare with per_page=1 in a single request without pagination', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const baseSha = '1'.repeat(40);
+  const headSha = 'a'.repeat(40);
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return new Response(JSON.stringify({
+      files: Array.from({ length: 120 }, (_, index) => ({
+        filename: `src/file-${index}.js`,
+        status: 'modified',
+        additions: 1,
+        deletions: 0,
+        patch: `@@ -1 +1,2 @@\n a\n+b${index}`,
+      })),
+    }), { status: 200 });
+  };
+
+  const files = await fetchPRCompareDiff('owner/repo', baseSha, headSha, 'token');
+
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0],
+    `https://api.github.com/repos/owner/repo/compare/${baseSha}...${headSha}?per_page=1`,
+  );
+  assert.equal(files.length, 120);
+  assert.equal(files[0].filename, 'src/file-0.js');
+  assert.equal(files[119].filename, 'src/file-119.js');
+});
+
+test('fetchPRCompareDiff backfills missing patches from raw compare diff', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const baseSha = '1'.repeat(40);
+  const headSha = 'a'.repeat(40);
+  const rawDiff = [
+    'diff --git a/big.js b/big.js',
+    'index 111..222 100644',
+    '--- a/big.js',
+    '+++ b/big.js',
+    '@@ -1,2 +1,2 @@',
+    '-old line',
+    '+new line',
+  ].join('\n');
+
+  const requests = [];
+  globalThis.fetch = async (url, options = {}) => {
+    requests.push({ url: String(url), accept: options.headers?.Accept });
+    if (options.headers?.Accept === 'application/vnd.github.diff') {
+      return new Response(rawDiff, { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      files: [{ filename: 'big.js', status: 'modified', additions: 1, deletions: 1 }],
+    }), { status: 200 });
+  };
+
+  const files = await fetchPRCompareDiff('owner/repo', baseSha, headSha, 'token');
+
+  assert.equal(files.length, 1);
+  assert.match(files[0].patch, /@@ -1,2 \+1,2 @@/);
+  assert.match(files[0].patch, /\+new line/);
+  assert.equal(requests.length, 2);
+  assert.equal(
+    requests[1].url,
+    `https://api.github.com/repos/owner/repo/compare/${baseSha}...${headSha}`,
+  );
+  assert.equal(requests[1].accept, 'application/vnd.github.diff');
+});
+
+test('fetchPRCompareDiff throws on HTTP error or missing files array', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const baseSha = '1'.repeat(40);
+  const headSha = 'a'.repeat(40);
+
+  globalThis.fetch = async () => new Response('not found', { status: 404 });
+  await assert.rejects(
+    () => fetchPRCompareDiff('owner/repo', baseSha, headSha, 'token'),
+    /Failed to fetch PR compare diff: 404/,
+  );
+
+  globalThis.fetch = async () => new Response(JSON.stringify({ status: 'ahead' }), { status: 200 });
+  await assert.rejects(
+    () => fetchPRCompareDiff('owner/repo', baseSha, headSha, 'token'),
+    /Failed to fetch PR compare diff: response missing files array/,
+  );
+});
+
+test('postPRReview includes commit_id only when commitId option is provided', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const payloads = [];
+  globalThis.fetch = async (_url, options = {}) => {
+    payloads.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ id: 1 }), { status: 200 });
+  };
+
+  const sha = 'a'.repeat(40);
+  await postPRReview('owner/repo', 7, 'review body', 'COMMENT', [], 'token', { commitId: sha });
+  await postPRReview('owner/repo', 7, 'review body', 'COMMENT', [], 'token');
+
+  assert.equal(payloads.length, 2);
+  assert.equal(payloads[0].commit_id, sha);
+  assert.equal('commit_id' in payloads[1], false);
 });

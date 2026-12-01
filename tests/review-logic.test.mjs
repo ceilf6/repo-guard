@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  COMMIT_SHA_PATTERN,
   buildReviewConfig,
   extractInlineComments,
   extractRecommendation,
@@ -8,6 +9,7 @@ import {
   getReviewNumber,
   isRepoGuardPublishedComment,
   isTriggeredByComment,
+  isValidCommitSha,
   mapRecommendationToEvent,
   normalizeReviewResponse,
   resolveReviewType,
@@ -75,6 +77,56 @@ test('validateReviewConfig always requires the GitHub token', () => {
     'LLM_API_KEY is required unless engine is claude-code or agy',
     'GITHUB_TOKEN is required',
   ]);
+});
+
+test('buildReviewConfig parses and normalizes HEAD_SHA to lowercase', () => {
+  const emptyConfig = buildReviewConfig({
+    REVIEW_ENGINE: 'agy',
+    GITHUB_TOKEN: 'gh-token',
+  });
+  assert.equal(emptyConfig.headSha, '');
+
+  const upperSha = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01';
+  const withSha = buildReviewConfig({
+    REVIEW_ENGINE: 'agy',
+    GITHUB_TOKEN: 'gh-token',
+    HEAD_SHA: `  ${upperSha}  `,
+  });
+  assert.equal(withSha.headSha, upperSha.toLowerCase());
+});
+
+test('validateReviewConfig accepts empty, 40-char, and 64-char hex HEAD_SHA and rejects invalid values', () => {
+  const sha40 = '0123456789abcdef0123456789abcdef01234567';
+  const sha64 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+  assert.ok(COMMIT_SHA_PATTERN instanceof RegExp);
+  assert.equal(isValidCommitSha(sha40), true);
+  assert.equal(isValidCommitSha(sha40.toUpperCase()), true);
+  assert.equal(isValidCommitSha(sha64), true);
+  assert.equal(isValidCommitSha(''), false);
+  assert.equal(isValidCommitSha('abc1234'), false);
+
+  for (const validHeadSha of ['', sha40, sha40.toUpperCase(), sha64]) {
+    assert.deepEqual(
+      validateReviewConfig(buildReviewConfig({
+        REVIEW_ENGINE: 'agy',
+        GITHUB_TOKEN: 'gh-token',
+        HEAD_SHA: validHeadSha,
+      })),
+      [],
+    );
+  }
+
+  for (const invalidHeadSha of ['abc1234', 'main', 'refs/pull/7/head', 'g'.repeat(40), 'a'.repeat(41)]) {
+    assert.deepEqual(
+      validateReviewConfig(buildReviewConfig({
+        REVIEW_ENGINE: 'agy',
+        GITHUB_TOKEN: 'gh-token',
+        HEAD_SHA: invalidHeadSha,
+      })),
+      ['HEAD_SHA must be a 40- or 64-character hex commit SHA'],
+    );
+  }
 });
 
 test('normalizeReviewResponse preserves every canonical PR field', () => {
