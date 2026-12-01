@@ -553,3 +553,351 @@ test('postPRReview includes commit_id only when commitId option is provided', as
   assert.equal(payloads[0].commit_id, sha);
   assert.equal('commit_id' in payloads[1], false);
 });
+
+test('DEFAULT_RETRY_DELAYS_MS provides >=30s total backoff across 5 retries', () => {
+  assert.deepEqual(githubApi.DEFAULT_RETRY_DELAYS_MS, [1000, 2000, 4000, 8000, 15000]);
+});
+
+test('parseLastHttpHeaderBlock ignores CONNECT and redirect blocks and extracts final headers', () => {
+  const raw = [
+    'HTTP/1.1 200 Connection established',
+    'Proxy-Agent: clash',
+    '',
+    'HTTP/2 302 ',
+    'location: https://api.github.com/repositories/1/pulls/2',
+    '',
+    'HTTP/2 200 ',
+    'content-type: application/json; charset=utf-8',
+    'x-ratelimit-remaining: 4999',
+    '',
+  ].join('\r\n');
+
+  const parsed = githubApi.parseLastHttpHeaderBlock(raw);
+  assert.equal(parsed.status, 200);
+  assert.deepEqual(parsed.headers, [
+    ['content-type', 'application/json; charset=utf-8'],
+    ['x-ratelimit-remaining', '4999'],
+  ]);
+
+  const tunnelOnly = githubApi.parseLastHttpHeaderBlock(
+    'HTTP/1.1 200 Connection established\r\nProxy-Agent: clash\r\n\r\n',
+  );
+  assert.equal(tunnelOnly.status, 0);
+  assert.deepEqual(tunnelOnly.headers, []);
+});
+
+test('curlFetch sends headers and body via stdin config without leaking token in argv and handles 204', async () => {
+  const http = await import('node:http');
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      received.push({
+        method: req.method,
+        url: req.url,
+        auth: req.headers.authorization,
+        contentType: req.headers['content-type'],
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      if (req.url === '/no-content') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, echoed: received.length }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+
+  const observedArgv = [];
+  try {
+    const secretToken = 'ghs_super_secret_token_do_not_leak';
+    const bodyText = JSON.stringify({ body: '中文评审内容\nLine "2" \\ backslash' });
+    const res = await githubApi.curlFetch(
+      `http://127.0.0.1:${port}/reviews`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: bodyText,
+      },
+      {
+        noproxy: true,
+        onSpawnArgs: (args) => observedArgv.push(...args),
+      },
+    );
+
+    assert.equal(res.status, 201);
+    assert.deepEqual(await res.json(), { ok: true, echoed: 1 });
+    assert.equal(observedArgv[0], '--disable', '--disable must be args[0] to ignore ~/.curlrc');
+    assert.equal(received.length, 1);
+    assert.equal(received[0].method, 'POST');
+    assert.equal(received[0].auth, `Bearer ${secretToken}`);
+    assert.equal(received[0].contentType, 'application/json');
+    assert.equal(received[0].body, bodyText);
+    assert.equal(
+      observedArgv.some((arg) => arg.includes(secretToken) || arg.includes('中文评审内容')),
+      false,
+      'secret token and request body must never appear in curl argv',
+    );
+
+    // Default Content-Type when omitted must NOT be application/x-www-form-urlencoded
+    await githubApi.curlFetch(
+      `http://127.0.0.1:${port}/plain`,
+      { method: 'POST', body: '{"a":1}' },
+      { noproxy: true },
+    );
+    assert.equal(received[1].contentType, 'text/plain;charset=UTF-8');
+
+    const noContentRes = await githubApi.curlFetch(
+      `http://127.0.0.1:${port}/no-content`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${secretToken}` } },
+      { noproxy: true },
+    );
+    assert.equal(noContentRes.status, 204);
+
+    await assert.rejects(
+      () =>
+        githubApi.curlFetch(
+          `http://127.0.0.1:${port}/bad`,
+          { headers: { '@evil': '1' } },
+          { noproxy: true },
+        ),
+      /Invalid HTTP header name/,
+    );
+    await assert.rejects(
+      () =>
+        githubApi.curlFetch(
+          `http://127.0.0.1:${port}/bad`,
+          { headers: { 'X-Test': 'line1\r\nInjected: 1' } },
+          { noproxy: true },
+        ),
+      /Invalid control character/,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('curlFetch preserves Authorization on same-origin redirect and strips it across origins', async () => {
+  const http = await import('node:http');
+  const crossAuth = [];
+  const sameAuth = [];
+
+  const crossServer = http.createServer((req, res) => {
+    crossAuth.push(req.headers.authorization || null);
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('cross-ok');
+  });
+  await new Promise((resolve) => crossServer.listen(0, '127.0.0.1', resolve));
+  const crossAddr = crossServer.address();
+  const crossPort = typeof crossAddr === 'object' && crossAddr ? crossAddr.port : 0;
+
+  let originPort = 0;
+  const originServer = http.createServer((req, res) => {
+    if (req.url === '/same-redirect') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${originPort}/same-dest` });
+      res.end();
+      return;
+    }
+    if (req.url === '/same-dest') {
+      sameAuth.push(req.headers.authorization || null);
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('same-ok');
+      return;
+    }
+    if (req.url === '/cross-redirect') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${crossPort}/dest` });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => originServer.listen(0, '127.0.0.1', resolve));
+  const originAddr = originServer.address();
+  originPort = typeof originAddr === 'object' && originAddr ? originAddr.port : 0;
+
+  try {
+    const sameRes = await githubApi.curlFetch(
+      `http://127.0.0.1:${originPort}/same-redirect`,
+      { headers: { Authorization: 'Bearer ghs_same_origin_secret' } },
+      { noproxy: true },
+    );
+    assert.equal(await sameRes.text(), 'same-ok');
+    assert.deepEqual(sameAuth, ['Bearer ghs_same_origin_secret']);
+
+    const crossRes = await githubApi.curlFetch(
+      `http://127.0.0.1:${originPort}/cross-redirect`,
+      { headers: { Authorization: 'Bearer ghs_cross_origin_secret' } },
+      { noproxy: true },
+    );
+    assert.equal(await crossRes.text(), 'cross-ok');
+    assert.deepEqual(crossAuth, [null]);
+  } finally {
+    await new Promise((resolve) => originServer.close(resolve));
+    await new Promise((resolve) => crossServer.close(resolve));
+  }
+});
+
+test('postPRReview and postComment auto-recover via NATIVE_FETCH -> curlFetch with application/json', async (t) => {
+  const http = await import('node:http');
+  const savedNoProxy = process.env.NO_PROXY;
+  const savedNoProxyLower = process.env.no_proxy;
+  process.env.NO_PROXY = '127.0.0.1,localhost';
+  process.env.no_proxy = '127.0.0.1,localhost';
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    githubApi.resetCurlFallbackState();
+    if (savedNoProxy === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = savedNoProxy;
+    if (savedNoProxyLower === undefined) delete process.env.no_proxy;
+    else process.env.no_proxy = savedNoProxyLower;
+  });
+
+  // Ensure globalThis.fetch is the real native fetch so NATIVE_FETCH branch executes!
+  globalThis.fetch = originalFetch;
+  githubApi.resetCurlFallbackState();
+
+  const curlReceived = [];
+  let nodeDropCount = 0;
+  const server = http.createServer((req, res) => {
+    const ua = String(req.headers['user-agent'] || '');
+    if (!ua.toLowerCase().startsWith('curl/')) {
+      nodeDropCount += 1;
+      req.socket.destroy();
+      return;
+    }
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      curlReceived.push({
+        url: req.url,
+        contentType: req.headers['content-type'],
+        auth: req.headers.authorization,
+        payload: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: curlReceived.length }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const apiBaseUrl = `http://127.0.0.1:${port}`;
+  const sha = 'b'.repeat(40);
+
+  try {
+    await postPRReview('owner/repo', 91, 'LGTM body', 'APPROVE', [], 'ghs_tok_1', {
+      commitId: sha,
+      apiBaseUrl,
+      retryDelaysMs: [1],
+    });
+    // Second call uses sticky curl transport without re-hitting broken native fetch
+    await githubApi.postComment('owner/repo', 91, 'Comment body', 'ghs_tok_1', {
+      apiBaseUrl,
+      retryDelaysMs: [1],
+    });
+
+    assert.equal(nodeDropCount, 2, `expected only first call native fetch attempts to be dropped, got ${nodeDropCount}`);
+    assert.equal(curlReceived.length, 2);
+    assert.equal(curlReceived[0].url, '/repos/owner/repo/pulls/91/reviews');
+    assert.equal(curlReceived[0].contentType, 'application/json');
+    assert.equal(curlReceived[0].auth, 'Bearer ghs_tok_1');
+    assert.equal(curlReceived[0].payload.commit_id, sha);
+    assert.equal(curlReceived[0].payload.event, 'APPROVE');
+
+    assert.equal(curlReceived[1].url, '/repos/owner/repo/issues/91/comments');
+    assert.equal(curlReceived[1].contentType, 'application/json');
+    assert.match(curlReceived[1].payload.body, /Comment body/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('githubFetch falls back to curl (proxy then noproxy) when native fetch fails with ECONNRESET or 502', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  globalThis.fetch = async () => {
+    const err = new TypeError('fetch failed');
+    err.cause = { code: 'ECONNRESET' };
+    throw err;
+  };
+
+  const curlCalls = [];
+  const mockCurlFallback = async (_url, _options, curlOpts) => {
+    curlCalls.push(Boolean(curlOpts.noproxy));
+    if (!curlOpts.noproxy) {
+      throw new Error('curl proxy tunnel reset');
+    }
+    return new Response(JSON.stringify({ rescued: true }), { status: 200 });
+  };
+
+  const res = await githubApi.githubFetch(
+    'https://api.github.com/repos/owner/repo/pulls/1/reviews',
+    { method: 'POST', body: '{}' },
+    [1],
+    { curlFallback: mockCurlFallback },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { rescued: true });
+  assert.deepEqual(curlCalls, [false, true]);
+
+  // Also rescue persistent 502 from local proxy via curl fallback
+  globalThis.fetch = async () => new Response('proxy 502', { status: 502 });
+  const curl502Calls = [];
+  const res502 = await githubApi.githubFetch(
+    'https://api.github.com/repos/owner/repo/pulls/1',
+    {},
+    [1],
+    {
+      curlFallback: async (_url, _options, curlOpts) => {
+        curl502Calls.push(Boolean(curlOpts.noproxy));
+        if (!curlOpts.noproxy) {
+          return new Response('still 502 via proxy', { status: 502 });
+        }
+        return new Response(JSON.stringify({ ok: 1 }), { status: 200 });
+      },
+    },
+  );
+  assert.equal(res502.status, 200);
+  assert.deepEqual(curl502Calls, [false, true]);
+});
+
+test('githubFetch preserves original fetch error when curl fallbacks also fail', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  globalThis.fetch = async () => {
+    const err = new TypeError('fetch failed');
+    err.cause = { code: 'UND_ERR_CONNECT_TIMEOUT' };
+    throw err;
+  };
+
+  await assert.rejects(
+    () =>
+      githubApi.githubFetch(
+        'https://api.github.com/zen',
+        {},
+        [1],
+        {
+          curlRetryDelayMs: 1,
+          curlFallback: async () => {
+            throw new Error('curl exit 28');
+          },
+        },
+      ),
+    /GitHub API request failed: fetch failed \(UND_ERR_CONNECT_TIMEOUT\).*curl fallback failed: curl exit 28/,
+  );
+});
