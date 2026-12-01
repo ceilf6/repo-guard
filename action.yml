@@ -71,23 +71,35 @@ runs:
   steps:
     - name: Initialize skills submodule
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GIT_TERMINAL_PROMPT: "0"
       run: |
-        SKILLS_DIR="${{ github.action_path }}/skills"
-        if [ ! -d "$SKILLS_DIR/code-reviewer" ]; then
+        SKILLS_DIR="$ACTION_PATH/skills"
+        has_skills() {
+          [ -f "$SKILLS_DIR/code-reviewer/SKILL.md" ] && [ -f "$SKILLS_DIR/issue-reviewer/SKILL.md" ]
+        }
+        if ! has_skills; then
           for attempt in 1 2 3; do
             rm -rf "$SKILLS_DIR"
-            if git clone --depth 1 https://github.com/ceilf6/ceilf6-skills.git "$SKILLS_DIR"; then
+            if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=10 \
+              clone --depth 1 https://github.com/ceilf6/ceilf6-skills.git "$SKILLS_DIR" && has_skills; then
               break
             fi
             rm -rf "$SKILLS_DIR"
             if env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
               git -c http.proxy= -c https.proxy= -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=10 \
-              clone --depth 1 https://github.com/ceilf6/ceilf6-skills.git "$SKILLS_DIR"; then
+              clone --depth 1 https://github.com/ceilf6/ceilf6-skills.git "$SKILLS_DIR" && has_skills; then
               break
             fi
-            sleep $((attempt * 3))
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 3))
+            fi
           done
-          test -d "$SKILLS_DIR/code-reviewer"
+          if ! has_skills; then
+            rm -rf "$SKILLS_DIR"
+            exit 1
+          fi
         fi
     - name: Run review
       shell: bash

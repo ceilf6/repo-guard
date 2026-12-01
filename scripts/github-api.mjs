@@ -13,13 +13,38 @@ const MAX_LINKED_ISSUES = 10;
 const MAX_LINKED_ISSUE_BODY_CHARS = 12000;
 const HEADER = '> 🛡️ [ceilf6/repo-guard](https://github.com/ceilf6/repo-guard)\n\n';
 const TRANSIENT_GITHUB_STATUSES = new Set([502, 503, 504]);
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 export const DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 const NATIVE_FETCH = globalThis.fetch;
 const DEFAULT_CURL_BIN = existsSync('/usr/bin/curl') ? '/usr/bin/curl' : 'curl';
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const CURL_ENV_SECRET_DENYLIST = [
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'CEILF6_GITHUB_TOKEN',
+  'LLM_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+];
+const PROXY_ENV_KEYS = [
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+];
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function redactCurlDiagnostic(text, maxLen = 500) {
+  const redacted = String(text || '')
+    .replace(/(Authorization\s*:\s*)(?:Bearer|token)\s+\S+/gi, '$1[REDACTED]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[REDACTED]');
+  return redacted.length > maxLen ? `${redacted.slice(0, maxLen)}...` : redacted;
 }
 
 function formatFetchError(err) {
@@ -32,26 +57,49 @@ function formatFetchError(err) {
 
 function escapeCurlConfigValue(value) {
   const str = String(value);
-  if (str.includes('\0')) {
-    throw new Error('Invalid NUL byte in curl configuration value');
+  if (str.includes('\0') || str.includes('\r') || str.includes('\n')) {
+    throw new Error('Invalid control character in curl configuration value');
   }
   return str
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
-    .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n')
     .replace(/\t/g, '\\t');
 }
 
 function normalizeHeaderEntries(rawHeaders) {
   if (!rawHeaders) return [];
+  /** @type {Array<[string, string]>} */
+  let pairs;
   if (typeof Headers !== 'undefined' && rawHeaders instanceof Headers) {
-    return [...rawHeaders.entries()];
+    pairs = [...rawHeaders.entries()];
+  } else if (Array.isArray(rawHeaders)) {
+    pairs = rawHeaders.map(([k, v]) => [String(k), String(v)]);
+  } else {
+    pairs = Object.entries(rawHeaders).map(([k, v]) => [String(k), String(v)]);
   }
-  if (Array.isArray(rawHeaders)) {
-    return rawHeaders.map(([k, v]) => [String(k), String(v)]);
+  for (const [key, val] of pairs) {
+    if (!HTTP_HEADER_NAME_RE.test(key)) {
+      throw new Error(`Invalid HTTP header name: ${key}`);
+    }
+    if (val.includes('\0') || val.includes('\r') || val.includes('\n')) {
+      throw new Error(`Invalid control character in HTTP header ${key}`);
+    }
   }
-  return Object.entries(rawHeaders).map(([k, v]) => [String(k), String(v)]);
+  return pairs;
+}
+
+function buildCurlEnv(noproxy) {
+  /** @type {Record<string, string | undefined>} */
+  const env = { ...process.env };
+  for (const secretKey of CURL_ENV_SECRET_DENYLIST) {
+    delete env[secretKey];
+  }
+  if (noproxy) {
+    for (const proxyKey of PROXY_ENV_KEYS) {
+      delete env[proxyKey];
+    }
+  }
+  return env;
 }
 
 export function parseLastHttpHeaderBlock(rawHeadersText) {
@@ -61,9 +109,17 @@ export function parseLastHttpHeaderBlock(rawHeadersText) {
   let inBlock = false;
 
   for (const rawLine of String(rawHeadersText || '').split(/\r?\n/)) {
-    const statusMatch = rawLine.match(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})\b/i);
+    const statusMatch = rawLine.match(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})(?:\s+(.*))?$/i);
     if (statusMatch) {
-      status = Number.parseInt(statusMatch[1], 10);
+      const code = Number.parseInt(statusMatch[1], 10);
+      const reason = (statusMatch[2] || '').trim();
+      // Ignore HTTP CONNECT proxy tunnel establishment responses so an upstream
+      // failure after tunnel setup can never be mistaken for an origin 200 OK.
+      if (code === 200 && /^connection\s+established$/i.test(reason)) {
+        inBlock = false;
+        continue;
+      }
+      status = code;
       headers = [];
       inBlock = true;
       continue;
@@ -83,14 +139,23 @@ export function parseLastHttpHeaderBlock(rawHeadersText) {
 }
 
 export async function curlFetch(url, options = {}, curlOptions = {}) {
+  const parsedUrl = new URL(String(url));
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new Error(`Unsupported URL protocol for curlFetch: ${parsedUrl.protocol}`);
+  }
+  const allowedProto = parsedUrl.protocol === 'https:' ? '=https' : '=http,https';
   const method = String(options.method || 'GET').toUpperCase();
   const hasBody = options.body !== undefined && options.body !== null;
+  const maxTimeSec = Math.max(1, Number(curlOptions.maxTimeSec || 45));
+  const connectTimeoutSec = Math.max(1, Number(curlOptions.connectTimeoutSec || 10));
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'repo-guard-curl-'));
   const reqBodyPath = path.join(tmpDir, 'req.body');
   const resHeaderPath = path.join(tmpDir, 'res.headers');
   const resBodyPath = path.join(tmpDir, 'res.body');
 
   try {
+    const headerEntries = normalizeHeaderEntries(options.headers);
+    const hasContentType = headerEntries.some(([k]) => k.toLowerCase() === 'content-type');
     const configLines = [
       `url = "${escapeCurlConfigValue(String(url))}"`,
       'location',
@@ -100,26 +165,41 @@ export async function curlFetch(url, options = {}, curlOptions = {}) {
     } else if (method !== 'GET' && !(method === 'POST' && hasBody)) {
       configLines.push(`request = "${escapeCurlConfigValue(method)}"`);
     }
-    for (const [key, val] of normalizeHeaderEntries(options.headers)) {
+    for (const [key, val] of headerEntries) {
       configLines.push(`header = "${escapeCurlConfigValue(`${key}: ${val}`)}"`);
     }
     if (hasBody) {
+      const isBinary = options.body instanceof Uint8Array;
       const bodyData =
-        typeof options.body === 'string' || options.body instanceof Uint8Array
+        typeof options.body === 'string' || isBinary
           ? options.body
           : String(options.body);
+      if (!hasContentType) {
+        // Prevent curl's `--data-binary` default `application/x-www-form-urlencoded`,
+        // aligning with Fetch spec defaults so GitHub REST endpoints never reject JSON.
+        const defaultContentType = isBinary
+          ? 'application/octet-stream'
+          : 'text/plain;charset=UTF-8';
+        configLines.push(`header = "Content-Type: ${defaultContentType}"`);
+      }
       await writeFile(reqBodyPath, bodyData, { mode: 0o600 });
       configLines.push(`data-binary = "@${escapeCurlConfigValue(reqBodyPath)}"`);
     }
     const configPayload = `${configLines.join('\n')}\n`;
 
+    // `--disable` MUST be args[0] so curl ignores any host ~/.curlrc (verbose/fail/include).
     const args = [
+      '--disable',
       '--silent',
       '--show-error',
+      '--proto',
+      allowedProto,
+      '--proto-redir',
+      allowedProto,
       '--connect-timeout',
-      String(curlOptions.connectTimeoutSec || 10),
+      String(connectTimeoutSec),
       '--max-time',
-      String(curlOptions.maxTimeSec || 45),
+      String(maxTimeSec),
       '--dump-header',
       resHeaderPath,
       '--output',
@@ -138,20 +218,37 @@ export async function curlFetch(url, options = {}, curlOptions = {}) {
 
     const { stdout } = await new Promise((resolve, reject) => {
       const child = spawn(curlOptions.curlBin || DEFAULT_CURL_BIN, args, {
+        cwd: tmpDir,
+        env: buildCurlEnv(Boolean(curlOptions.noproxy)),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
+      let killedByWatchdog = false;
+      const watchdog = setTimeout(() => {
+        killedByWatchdog = true;
+        child.kill('SIGKILL');
+      }, (maxTimeSec + 5) * 1000);
+      if (typeof watchdog.unref === 'function') watchdog.unref();
+
       /** @type {Buffer[]} */
       const outChunks = [];
       /** @type {Buffer[]} */
       const errChunks = [];
       child.stdout.on('data', (chunk) => outChunks.push(Buffer.from(chunk)));
       child.stderr.on('data', (chunk) => errChunks.push(Buffer.from(chunk)));
-      child.on('error', reject);
+      child.on('error', (err) => {
+        clearTimeout(watchdog);
+        reject(err);
+      });
       child.stdin.on('error', () => {});
       child.stdin.end(configPayload, 'utf8');
       child.on('close', (code) => {
+        clearTimeout(watchdog);
         const outText = Buffer.concat(outChunks).toString('utf8');
-        const errText = Buffer.concat(errChunks).toString('utf8').trim();
+        const errText = redactCurlDiagnostic(Buffer.concat(errChunks).toString('utf8').trim());
+        if (killedByWatchdog) {
+          reject(new Error(`curl timed out after ${maxTimeSec}s watchdog`));
+          return;
+        }
         if (code !== 0) {
           reject(new Error(errText || `curl exited with code ${code}`));
           return;
@@ -160,9 +257,11 @@ export async function curlFetch(url, options = {}, curlOptions = {}) {
       });
     });
 
-    const rawHeaders = existsSync(resHeaderPath) ? await readFile(resHeaderPath, 'utf8') : '';
+    const rawHeaders = existsSync(resHeaderPath) ? await readFile(resHeaderPath, 'latin1') : '';
     const parsed = parseLastHttpHeaderBlock(rawHeaders);
-    const status = Number.parseInt(stdout.trim(), 10) || parsed.status;
+    const trimmedOut = stdout.trim();
+    const curlCode = Number.parseInt(trimmedOut, 10);
+    const status = curlCode > 0 ? curlCode : trimmedOut === '000' ? 0 : parsed.status;
     if (!status) {
       throw new Error('curl completed without an HTTP status code');
     }
@@ -188,16 +287,20 @@ async function tryCurlFallbacks(url, options, curlRunner) {
     const modeLabel = noproxy ? 'curl --noproxy *' : 'curl (env proxy)';
     try {
       const res = await curlRunner(url, options, { noproxy });
-      if (TRANSIENT_GITHUB_STATUSES.has(res.status) && !noproxy) {
-        console.warn(`GitHub API ${modeLabel} returned HTTP ${res.status} on ${url}, retrying direct...`);
+      if (TRANSIENT_GITHUB_STATUSES.has(res.status)) {
         lastTransientRes = res;
-        continue;
+        if (!noproxy) {
+          console.warn(`GitHub API ${modeLabel} returned HTTP ${res.status} on ${url}, retrying direct...`);
+          continue;
+        }
+        console.warn(`GitHub API ${modeLabel} still returned transient HTTP ${res.status} on ${url}.`);
+        return { res, err: null };
       }
       console.warn(`GitHub API recovered via ${modeLabel} on ${url} (HTTP ${res.status}).`);
       return { res, err: null };
     } catch (curlErr) {
       lastCurlErr = curlErr;
-      console.warn(`GitHub API ${modeLabel} failed on ${url}: ${formatFetchError(curlErr)}`);
+      console.warn(`GitHub API ${modeLabel} failed on ${url}: ${redactCurlDiagnostic(formatFetchError(curlErr))}`);
     }
   }
 
@@ -651,18 +754,24 @@ function truncateIssueBody(issue) {
   };
 }
 
-export async function postComment(repo, number, body, token) {
+export async function postComment(repo, number, body, token, options = {}) {
   const markedBody = `${HEADER}${body}`;
-  const res = await githubFetch(`${GITHUB_API}/repos/${repo}/issues/${number}/comments`, {
-    method: 'POST',
-    headers: headers(token),
-    body: JSON.stringify({ body: markedBody }),
-  });
+  const apiBase = options?.apiBaseUrl || GITHUB_API;
+  const res = await githubFetch(
+    `${apiBase}/repos/${repo}/issues/${number}/comments`,
+    {
+      method: 'POST',
+      headers: jsonHeaders(token),
+      body: JSON.stringify({ body: markedBody }),
+    },
+    options?.retryDelaysMs,
+  );
   if (!res.ok) throw new Error(`Failed to post comment: ${res.status}`);
 }
 
 export async function postPRReview(repo, prNumber, body, event, comments, token, options = {}) {
   const markedBody = `${HEADER}${body}`;
+  const apiBase = options?.apiBaseUrl || GITHUB_API;
   const payload = {
     body: markedBody,
     event,
@@ -670,11 +779,15 @@ export async function postPRReview(repo, prNumber, body, event, comments, token,
     ...(options?.commitId ? { commit_id: options.commitId } : {}),
   };
 
-  const res = await githubFetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`, {
-    method: 'POST',
-    headers: headers(token),
-    body: JSON.stringify(payload),
-  });
+  const res = await githubFetch(
+    `${apiBase}/repos/${repo}/pulls/${prNumber}/reviews`,
+    {
+      method: 'POST',
+      headers: jsonHeaders(token),
+      body: JSON.stringify(payload),
+    },
+    options?.retryDelaysMs,
+  );
   if (!res.ok) {
     const errBody = await res.text();
     throw new Error(`Failed to post PR review: ${res.status} ${errBody}`);
