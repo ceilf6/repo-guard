@@ -54,11 +54,20 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || format('refs/pull/{0}/head', github.event.issue.number) }}
           path: pr-head
           persist-credentials: false
+      - name: Resolve checked-out PR head SHA
+        id: pr-head-sha
+        if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+        run: |
+          set -euo pipefail
+          sha=$(env -u GIT_DIR -u GIT_WORK_TREE git -C pr-head rev-parse HEAD | tr 'A-F' 'a-f')
+          [[ "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || { echo "::error::invalid pr-head SHA: $sha"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: ./
         with:
           type: both
           engine: ${{ vars.REPO_GUARD_ENGINE || 'api' }}
           workspace: ${{ (github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)) && format('{0}/pr-head', github.workspace) || github.workspace }}
+          head-sha: ${{ steps.pr-head-sha.outputs.sha }}
           claude-model: ${{ vars.CLAUDE_CODE_MODEL }}
           agy-model: ${{ vars.AGY_MODEL }}
           provider: ${{ vars.LLM_PROVIDER || 'anthropic' }}

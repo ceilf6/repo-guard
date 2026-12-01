@@ -1,11 +1,11 @@
 // @ts-check
-import { listIssueComments, postComment, searchIssuesAndPullRequests } from './github-api.mjs';
+import { listIssueComments, searchIssuesAndPullRequests } from './github-api.mjs';
 import { buildPRReview } from './pr-reviewer.mjs';
 import {
   buildExternalDispatcherConfig,
   candidateFromSearchItem,
-  externalMarker,
   extractExternalUserPrompt,
+  publishExternalPRReviewIfCurrent,
   selectUnprocessedTrigger,
   validateExternalDispatcherConfig,
 } from './external-dispatcher-logic.mjs';
@@ -65,12 +65,16 @@ async function main() {
         userPrompt,
       });
 
-      await postComment(
-        candidate.repo,
-        candidate.number,
-        `${externalMarker(trigger.id)}\n\n${review.response}`,
-        config.githubToken,
-      );
+      const pub = await publishExternalPRReviewIfCurrent({
+        review,
+        repo: candidate.repo,
+        prNumber: candidate.number,
+        triggerId: trigger.id,
+        githubToken: config.githubToken,
+      });
+      if (!pub.posted) {
+        continue;
+      }
       console.log(`Posted external Repo Guard comment to ${candidate.repo}#${candidate.number}.`);
       reviewed++;
     } catch (err) {

@@ -111,6 +111,7 @@ export async function fetchPRInfo(repo, prNumber, token) {
     body: data.body || '',
     url: data.html_url,
     base: data.base.ref,
+    baseSha: data.base?.sha || '',
     head: data.head.ref,
     headSha: data.head.sha,
     user: data.user.login,
@@ -118,6 +119,56 @@ export async function fetchPRInfo(repo, prNumber, token) {
     deletions: data.deletions,
     changedFiles: data.changed_files,
   };
+}
+
+export async function fetchPRCompareDiff(repo, baseSha, headSha, token) {
+  const compareURL = `${GITHUB_API}/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`;
+  const res = await githubFetch(`${compareURL}?per_page=1`, {
+    headers: headers(token),
+  });
+  if (!res.ok) throw new Error(`Failed to fetch PR compare diff: ${res.status}`);
+
+  const data = await res.json();
+  if (!Array.isArray(data?.files)) {
+    throw new Error('Failed to fetch PR compare diff: response missing files array');
+  }
+
+  const files = data.files.map((f) => ({
+    filename: f.filename,
+    status: f.status,
+    additions: f.additions,
+    deletions: f.deletions,
+    patch: f.patch || '',
+  }));
+
+  const needsBackfill = files.some((f) => !f.patch && f.additions + f.deletions > 0);
+  if (needsBackfill) {
+    const rawDiff = await fetchPRCompareRawDiff(repo, baseSha, headSha, token);
+    if (rawDiff) {
+      const patches = parseUnifiedDiffPatches(rawDiff);
+      for (const file of files) {
+        if (!file.patch && patches.has(file.filename)) {
+          file.patch = patches.get(file.filename);
+        }
+      }
+    }
+  }
+
+  return files;
+}
+
+export async function fetchPRCompareRawDiff(repo, baseSha, headSha, token) {
+  const res = await githubFetch(
+    `${GITHUB_API}/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`,
+    {
+      headers: { ...headers(token), Accept: 'application/vnd.github.diff' },
+    },
+  );
+  if (!res.ok) {
+    console.warn(`Failed to fetch raw PR compare diff: ${res.status}`);
+    return null;
+  }
+  return res.text();
 }
 
 export async function fetchPRDiff(repo, prNumber, token) {
@@ -401,12 +452,13 @@ export async function postComment(repo, number, body, token) {
   if (!res.ok) throw new Error(`Failed to post comment: ${res.status}`);
 }
 
-export async function postPRReview(repo, prNumber, body, event, comments, token) {
+export async function postPRReview(repo, prNumber, body, event, comments, token, options = {}) {
   const markedBody = `${HEADER}${body}`;
   const payload = {
     body: markedBody,
     event,
     comments: comments || [],
+    ...(options?.commitId ? { commit_id: options.commitId } : {}),
   };
 
   const res = await githubFetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`, {

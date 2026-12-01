@@ -8,6 +8,7 @@ import {
   hasExternalMarker,
   isExternalTriggerComment,
   parseMaxReviews,
+  publishExternalPRReviewIfCurrent,
   selectUnprocessedTrigger,
   validateExternalDispatcherConfig,
 } from '../scripts/external-dispatcher-logic.mjs';
@@ -127,4 +128,136 @@ test('parseMaxReviews applies defaults and rejects invalid limits', () => {
   assert.equal(parseMaxReviews('2', 3), 2);
   assert.throws(() => parseMaxReviews('0', 3), /positive integer/);
   assert.throws(() => parseMaxReviews('1.5', 3), /positive integer/);
+});
+
+const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SHA_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const originalFetch = globalThis.fetch;
+
+test('publishExternalPRReviewIfCurrent skips without posting marker when review is already stale', async () => {
+  let fetchCalls = 0;
+  let commentCalls = 0;
+  const warnings = [];
+
+  const result = await publishExternalPRReviewIfCurrent(
+    {
+      review: { stale: true, reviewedHeadSha: SHA_A, currentHeadSha: SHA_B },
+      repo: 'owner/repo',
+      prNumber: 12,
+      triggerId: 99,
+      githubToken: 'tok',
+    },
+    {
+      fetchPRInfo: async () => { fetchCalls++; return { headSha: SHA_B }; },
+      postComment: async () => { commentCalls++; },
+      logger: { warn(msg) { warnings.push(String(msg)); } },
+    },
+  );
+
+  assert.deepEqual(result, { posted: false, reason: 'stale', currentHeadSha: SHA_B });
+  assert.equal(warnings.length, 1);
+  assert.equal(fetchCalls, 0);
+  assert.equal(commentCalls, 0);
+});
+
+test('publishExternalPRReviewIfCurrent skips without writing externalMarker when PR HEAD moved to SHA_B', async () => {
+  let commentCalls = 0;
+  const warnings = [];
+
+  const result = await publishExternalPRReviewIfCurrent(
+    {
+      review: {
+        stale: false,
+        reviewedHeadSha: SHA_A,
+        response: '## 代码评审报告: External PR',
+      },
+      repo: 'owner/repo',
+      prNumber: 12,
+      triggerId: 99,
+      githubToken: 'tok',
+    },
+    {
+      fetchPRInfo: async () => ({ headSha: SHA_B }),
+      postComment: async () => { commentCalls++; },
+      logger: { warn(msg) { warnings.push(String(msg)); } },
+    },
+  );
+
+  assert.deepEqual(result, {
+    posted: false,
+    reason: 'stale',
+    currentHeadSha: SHA_B,
+  });
+  assert.equal(warnings.length, 1);
+  assert.equal(commentCalls, 0);
+});
+
+test('publishExternalPRReviewIfCurrent uses default fetchPRInfo and postComment when deps is omitted', async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  let remoteHead = SHA_A;
+  const postedBodies = [];
+
+  globalThis.fetch = async (url, options = {}) => {
+    const urlStr = String(url);
+    if (urlStr === 'https://api.github.com/repos/owner/repo/pulls/12') {
+      return new Response(JSON.stringify({
+        number: 12,
+        title: 'External PR',
+        body: '',
+        html_url: 'https://github.com/owner/repo/pull/12',
+        base: { ref: 'main', sha: '1'.repeat(40) },
+        head: { ref: 'feat', sha: remoteHead },
+        user: { login: 'contributor' },
+        additions: 1,
+        deletions: 0,
+        changed_files: 1,
+      }), { status: 200 });
+    }
+    if (urlStr === 'https://api.github.com/repos/owner/repo/issues/12/comments') {
+      postedBodies.push(JSON.parse(options.body).body);
+      return new Response(JSON.stringify({ id: 501 }), { status: 201 });
+    }
+    throw new Error(`unexpected fetch: ${urlStr}`);
+  };
+
+  const posted = await publishExternalPRReviewIfCurrent({
+    review: {
+      stale: false,
+      reviewedHeadSha: SHA_A,
+      response: '## 代码评审报告: External PR',
+    },
+    repo: 'owner/repo',
+    prNumber: 12,
+    triggerId: 99,
+    githubToken: 'tok',
+  });
+
+  assert.deepEqual(posted, { posted: true });
+  assert.equal(postedBodies.length, 1);
+  assert.match(postedBodies[0], new RegExp(externalMarker(99)));
+  assert.match(postedBodies[0], /## 代码评审报告: External PR/);
+
+  // Now advance remoteHead to SHA_B and omit deps again — no second comment may be posted.
+  remoteHead = SHA_B;
+  const skipped = await publishExternalPRReviewIfCurrent({
+    review: {
+      stale: false,
+      reviewedHeadSha: SHA_A,
+      response: '## 代码评审报告: Stale External PR',
+    },
+    repo: 'owner/repo',
+    prNumber: 12,
+    triggerId: 100,
+    githubToken: 'tok',
+  });
+
+  assert.deepEqual(skipped, {
+    posted: false,
+    reason: 'stale',
+    currentHeadSha: SHA_B,
+  });
+  assert.equal(postedBodies.length, 1);
 });

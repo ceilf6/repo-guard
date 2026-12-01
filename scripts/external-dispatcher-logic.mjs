@@ -1,4 +1,5 @@
 // @ts-check
+import { fetchPRInfo, postComment } from './github-api.mjs';
 import { isRepoGuardPublishedComment } from './review-logic.mjs';
 import { isLocalCliEngine, parseLLMConnectionEnv } from './review-engine.mjs';
 
@@ -39,6 +40,40 @@ export function externalMarker(commentId) {
 export function hasExternalMarker(comments, commentId) {
   const marker = externalMarker(commentId);
   return (comments || []).some((comment) => String(comment?.body || '').includes(marker));
+}
+
+export async function publishExternalPRReviewIfCurrent(
+  { review, repo, prNumber, triggerId, githubToken },
+  deps = {},
+) {
+  const {
+    fetchPRInfo: fetchPRInfoFn = fetchPRInfo,
+    postComment: postCommentFn = postComment,
+    logger = console,
+  } = deps;
+
+  if (review.stale) {
+    logger.warn(
+      `Skipping stale external Repo Guard review for ${repo}#${prNumber}: head moved from ${review.reviewedHeadSha} to ${review.currentHeadSha || 'unknown'}.`,
+    );
+    return { posted: false, reason: 'stale', currentHeadSha: review.currentHeadSha || '' };
+  }
+
+  const latest = await fetchPRInfoFn(repo, prNumber, githubToken);
+  if (!latest?.headSha || latest.headSha.toLowerCase() !== review.reviewedHeadSha.toLowerCase()) {
+    logger.warn(
+      `Skipping stale external Repo Guard comment for ${repo}#${prNumber}: head moved from ${review.reviewedHeadSha} to ${latest?.headSha || 'unknown'}.`,
+    );
+    return { posted: false, reason: 'stale', currentHeadSha: latest?.headSha || '' };
+  }
+
+  await postCommentFn(
+    repo,
+    prNumber,
+    `${externalMarker(triggerId)}\n\n${review.response}`,
+    githubToken,
+  );
+  return { posted: true };
 }
 
 export function extractExternalUserPrompt(commentBody = '', trigger = DEFAULT_EXTERNAL_TRIGGER) {
