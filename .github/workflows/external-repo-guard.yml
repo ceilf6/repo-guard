@@ -1,8 +1,9 @@
 name: External Repo Guard
 
 on:
-  schedule:
-    - cron: "17 * * * *"
+  # 跨仓公开 PR 定时巡检默认关闭以节省 Actions 资源；需要每小时自动巡检时取消以下 schedule 注释。
+  # schedule:
+  #   - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
