@@ -1,5 +1,10 @@
 # Repo Guard
 
+> [!NOTE]
+> **维护状态**：`repo-guard` 当前处于**稳定维护期**，仅接收安全修复与关键兼容性维护。GitHub Marketplace Action 保持可用，适合需要零本地配置、云端自动执行 GitHub PR 初审与 Issue 分诊的仓库。
+>
+> 面向本地多 Agent CLI 协作开发的主力方案（`plan`）与代码（`code`）交叉评审工具见 **[ceilf6/review-board](https://github.com/ceilf6/review-board)**（支持跨厂商多模型并发评审、跨轮裁决账本、边界冻结防纠缠与本地人工把关看板）。
+
 **智能体开发闭环 issue → PR → CR 中的评审环节**，以 GitHub Action 形态交付，已上架 GitHub Marketplace。
 
 AI-powered review bot for GitHub Issues and Pull Requests, built as the CR stage of an agent-driven development loop.
